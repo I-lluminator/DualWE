@@ -318,10 +318,12 @@
         <button id="disconnectButton" type="button" disabled>断开</button>
         <button id="startButton" class="primary" type="button" disabled>开始检测</button>
         <button id="stopButton" class="stop" type="button" disabled>停止检测</button>
+        <button id="standbyButton" type="button" disabled>长期休眠</button>
         <button id="clearButton" type="button">清空曲线</button>
         <button id="exportButton" type="button">导出 CSV</button>
         <p id="message" class="message">请使用安卓 Chrome，并通过 HTTPS 打开本页。</p>
       </div>
+      <p class="footer-note">停测 30 秒后自动短期休眠，网页命令可唤醒。长期休眠请先停止检测，再点击“长期休眠”；唤醒需按 STM32 复位键或重新上电。蓝牙模块仍供电。</p>
       <label>记录标签（用于 CSV 导出）
         <input id="testLabel" type="text" placeholder="例如 DualWE_R1" maxlength="48" autocomplete="off">
       </label>
@@ -446,6 +448,7 @@
     const MAX_PLOT_POINTS = 5000;
     const COMMAND_START = 0x01;
     const COMMAND_STOP = 0x02;
+    const COMMAND_ENTER_STANDBY = 0x03;
     const COMMAND_SET_SCAN_RANGE = 0x10;
     const COMMAND_GET_SCAN_RANGE = 0x11;
     const COMMAND_GET_SYSTEM_STATUS = 0x12;
@@ -461,6 +464,7 @@
       disconnectButton: document.getElementById('disconnectButton'),
       startButton: document.getElementById('startButton'),
       stopButton: document.getElementById('stopButton'),
+      standbyButton: document.getElementById('standbyButton'),
       clearButton: document.getElementById('clearButton'),
       exportButton: document.getElementById('exportButton'),
       testLabel: document.getElementById('testLabel'),
@@ -506,6 +510,8 @@
       : Date.now() & 0xFF;
     let pendingRequest = null;
     let measurementRunning = false;
+    let standbyInProgress = false;
+    let standbyAccepted = false;
 
     function setStatus(kind, text) {
       elements.status.className = `status ${kind || ''}`.trim();
@@ -527,8 +533,10 @@
     }
 
     function setControlButtons(enabled) {
+      enabled = enabled && !standbyInProgress && !standbyAccepted;
       elements.startButton.disabled = !enabled;
       elements.stopButton.disabled = !enabled;
+      elements.standbyButton.disabled = !enabled || measurementRunning;
       elements.refreshRangeButton.disabled = !enabled;
       elements.applyRangeButton.disabled = !enabled;
       elements.refreshDiagnosticsButton.disabled = !enabled;
@@ -578,7 +586,7 @@
         0x01: '未知命令',
         0x02: '数据长度错误',
         0x03: '参数无效',
-        0x04: '设备正在测量',
+        0x04: '设备忙，请稍后再试',
         0x05: '当前状态不允许执行',
         0x06: 'STM32内部执行错误',
         0x07: '协议版本不支持'
@@ -666,6 +674,8 @@
     }
 
     async function connectBle() {
+      standbyAccepted = false;
+      standbyInProgress = false;
       if (!window.isSecureContext) {
         setStatus('error', '环境不安全');
         setMessage('Web Bluetooth 要求 HTTPS；请勿直接用 file:// 打开。', true);
@@ -755,11 +765,14 @@
       controlCharacteristic = null;
       receiveBuffer = new Uint8Array(0);
       measurementRunning = false;
+      standbyInProgress = false;
       elements.connectButton.disabled = false;
       elements.disconnectButton.disabled = true;
       setControlButtons(false);
-      setStatus('', '未连接');
-      setMessage('BLE 已断开，可重新连接。');
+      setStatus('', standbyAccepted ? '已请求长期休眠' : '未连接');
+      setMessage(standbyAccepted
+        ? '长期休眠请求已确认，BLE 已断开。请按 STM32 复位键或重新上电，再连接网页；蓝牙模块仍供电。'
+        : 'BLE 已断开，可重新连接。');
       setParameterStatus('连接后将自动读取STM32中的当前参数。');
       elements.diagnosticsStatus.textContent =
         '连接后可读取初始化、错误、丢包和任务栈余量。';
@@ -798,6 +811,35 @@
       } catch (error) {
         setMessage(`停止失败：${error.message || error}`, true);
       } finally {
+        setControlButtons(Boolean(controlCharacteristic));
+      }
+    }
+
+    async function enterStandby() {
+      if (measurementRunning) {
+        setMessage('请先停止检测，再进入长期休眠。', true);
+        return;
+      }
+      if (pendingRequest || standbyInProgress) {
+        setMessage('请等待当前命令应答后再进入长期休眠。', true);
+        return;
+      }
+      standbyInProgress = true;
+      setControlButtons(false);
+      try {
+        const response = await sendProtocolCommand(COMMAND_ENTER_STANDBY);
+        if (response.data.length !== 1 || response.data[0] !== 0x05) {
+          throw new Error('长期休眠响应状态错误');
+        }
+        standbyAccepted = true;
+        disconnectBle();
+      } catch (error) {
+        const reason = error.status === 0x03 && error.data && error.data[0] === 1
+          ? '芯片选项字节需为软件看门狗、Standby 不复位；固件未更改选项字节'
+          : (error.message || error);
+        setMessage(`长期休眠未确认：${reason}。若设备已无应答，请复位或重新上电后重连。`, true);
+      } finally {
+        standbyInProgress = false;
         setControlButtons(Boolean(controlCharacteristic));
       }
     }
@@ -893,7 +935,8 @@
         0x01: '测量中',
         0x02: '已停止',
         0x03: '已完成',
-        0x04: '错误'
+        0x04: '错误',
+        0x05: '正在进入长期休眠'
       };
       return names[state] || `未知(${state})`;
     }
@@ -905,6 +948,7 @@
       try {
         const response = await sendProtocolCommand(COMMAND_GET_SYSTEM_STATUS);
         const status = parseSystemStatus(response.data);
+        measurementRunning = status.measurementState === 0x01;
         const errorHex = `0x${status.lastError.toString(16).padStart(4, '0')}`;
         elements.diagnosticsStatus.textContent = [
           `测量状态：${measurementStateText(status.measurementState)}`,
@@ -1483,6 +1527,7 @@
     elements.disconnectButton.addEventListener('click', disconnectBle);
     elements.startButton.addEventListener('click', startMeasurement);
     elements.stopButton.addEventListener('click', stopMeasurement);
+    elements.standbyButton.addEventListener('click', enterStandby);
     elements.refreshRangeButton.addEventListener('click', async () => {
       try {
         await getScanRange();
