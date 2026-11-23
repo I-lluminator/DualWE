@@ -586,7 +586,7 @@
       return names[status] || `未知状态 0x${status.toString(16).padStart(2, '0')}`;
     }
 
-    async function writeControlFrame(frame) {
+    async function writeRawControlFrame(frame) {
       if (!controlCharacteristic) {
         throw new Error('BLE 尚未连接');
       }
@@ -602,6 +602,12 @@
       } else {
         throw new Error('控制特征不支持写入');
       }
+    }
+
+    async function writeControlFrame(frame) {
+      await writeRawControlFrame(new Uint8Array(10).fill(0xff));
+      await new Promise(resolve => setTimeout(resolve, 30));
+      await writeRawControlFrame(frame);
     }
 
     function rejectPendingRequest(error) {
@@ -907,6 +913,17 @@
           `计数：UART丢字节${status.uartRxDrops}，命令队列满${status.commandQueueFull}，数据丢失${status.dataDrops}，DMA错误${status.dmaErrors}`,
           `最小剩余栈(字)：BT ${status.stackBluetooth} / DPV ${status.stackDpv} / UI ${status.stackUi} / MON ${status.stackMonitor}`
         ].join('\n');
+        const runtimeResponse = await sendProtocolCommand(0x13);
+        if (runtimeResponse.data.length !== 26) throw new Error('运行诊断长度错误');
+        const runtime = new DataView(runtimeResponse.data.buffer,
+          runtimeResponse.data.byteOffset, runtimeResponse.data.byteLength);
+        elements.diagnosticsStatus.textContent += '\n' + [
+          `CPU ${(runtime.getUint16(0, true) / 10).toFixed(1)}%`,
+          `SPI DMA ${runtime.getUint32(2, true)} / 错误 ${runtime.getUint32(6, true)}`,
+          `TX帧 ${runtime.getUint32(10, true)} / 错误 ${runtime.getUint32(14, true)}`,
+          `STOP唤醒 ${runtime.getUint32(18, true)}`,
+          `剩余堆 ${runtime.getUint16(22, true)} B / 最小 ${runtime.getUint16(24, true)} B`
+        ].join('，');
         return status;
       } finally {
         setControlButtons(Boolean(controlCharacteristic));
@@ -1073,10 +1090,20 @@
         plotData.splice(0, plotData.length - MAX_PLOT_POINTS);
       }
 
-      updateDetailValues();
-      updateCounters();
-      drawChart();
-      drawRawChart();
+      schedulePlotRefresh();
+    }
+
+    let plotRefreshPending = false;
+    function schedulePlotRefresh() {
+      if (plotRefreshPending) return;
+      plotRefreshPending = true;
+      requestAnimationFrame(() => {
+        plotRefreshPending = false;
+        updateDetailValues();
+        updateCounters();
+        drawChart();
+        drawRawChart();
+      });
     }
 
     function updateCounters() {
